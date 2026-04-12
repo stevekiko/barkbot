@@ -10,6 +10,7 @@ import logging
 import traceback
 
 from telegram import Update
+from telegram.error import NetworkError
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -48,6 +49,10 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     2. 通知用户操作出错
     3. 向管理员发送错误详情（包含堆栈信息）
     """
+    if isinstance(context.error, NetworkError):
+        logger.warning(f"网络异常 (NetworkError): {context.error}")
+        return
+
     logger.error("处理更新时发生异常:", exc_info=context.error)
 
     # 尝试通知触发错误的用户
@@ -95,7 +100,14 @@ def main():
     # 初始化数据库（创建表）
     init_db()
 
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app = (
+        ApplicationBuilder()
+        .token(BOT_TOKEN)
+        .connect_timeout(30)
+        .read_timeout(30)
+        .write_timeout(30)
+        .build()
+    )
 
     # ── 全局错误处理 ──
     app.add_error_handler(error_handler)
