@@ -32,6 +32,7 @@ from handlers.admin import (
     INPUT_USERNAME, INPUT_DISPLAY_NAME, INPUT_BARK_KEY, EDIT_VALUE,
 )
 from handlers.notify import handle_mention, handle_push_callback, log_group_id
+from handlers.group import cmd_activate, cmd_deactivate
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -159,6 +160,10 @@ def main():
 
     # /start 命令 — 打开管理面板
     app.add_handler(CommandHandler("start", start))
+    
+    # 激活 / 停用群组
+    app.add_handler(CommandHandler("add", cmd_activate))
+    app.add_handler(CommandHandler("del", cmd_deactivate))
 
     # 会话 handler（添加 / 编辑成员）
     app.add_handler(add_conv)

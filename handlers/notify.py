@@ -16,7 +16,7 @@ from telegram.ext import ContextTypes
 
 from bark import push, LEVEL_LABELS
 from config import ALLOWED_GROUPS, ADMIN_IDS
-from database import get_member, log_push
+from database import get_member, log_push, is_group_activated
 
 logger = logging.getLogger(__name__)
 
@@ -45,8 +45,9 @@ async def handle_mention(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if chat.type not in ("group", "supergroup"):
         return
 
-    # 群组白名单校验（ALLOWED_GROUPS 为空则不限制）
-    if ALLOWED_GROUPS and chat.id not in ALLOWED_GROUPS:
+    # 群组白名单校验 (旧版 ALLOWED_GROUPS 兜底 + 新版动态激活组判定)
+    is_allowed = (ALLOWED_GROUPS and chat.id in ALLOWED_GROUPS) or is_group_activated(chat.id)
+    if not is_allowed:
         return
 
     # 从消息实体中提取所有 @提醒

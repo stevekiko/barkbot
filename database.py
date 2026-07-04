@@ -43,6 +43,12 @@ def init_db():
             sender_id INTEGER,               -- 发送人 Telegram ID
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
+
+        CREATE TABLE IF NOT EXISTS activated_groups (
+            chat_id INTEGER PRIMARY KEY,
+            title TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
     """)
     conn.commit()
     conn.close()
@@ -151,3 +157,46 @@ def log_push(target_username: str, level: int, sender_id: int):
         conn.close()
     except Exception as e:
         logger.error(f"log_push 异常: {e}")
+
+
+def activate_group(chat_id: int, title: str) -> bool:
+    """激活群组"""
+    try:
+        conn = get_conn()
+        conn.execute(
+            "INSERT OR REPLACE INTO activated_groups (chat_id, title) VALUES (?, ?)",
+            (chat_id, title),
+        )
+        conn.commit()
+        conn.close()
+        return True
+    except Exception as e:
+        logger.error(f"activate_group 异常: {e}")
+        return False
+
+
+def deactivate_group(chat_id: int) -> bool:
+    """取消激活群组"""
+    try:
+        conn = get_conn()
+        cursor = conn.execute("DELETE FROM activated_groups WHERE chat_id = ?", (chat_id,))
+        conn.commit()
+        deleted = cursor.rowcount > 0
+        conn.close()
+        return deleted
+    except Exception as e:
+        logger.error(f"deactivate_group 异常: {e}")
+        return False
+
+
+def is_group_activated(chat_id: int) -> bool:
+    """检查群组是否已经被激活"""
+    try:
+        conn = get_conn()
+        row = conn.execute("SELECT 1 FROM activated_groups WHERE chat_id = ?", (chat_id,)).fetchone()
+        conn.close()
+        return bool(row)
+    except Exception as e:
+        logger.error(f"is_group_activated 异常: {e}")
+        return False
+
