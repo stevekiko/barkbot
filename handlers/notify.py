@@ -16,16 +16,30 @@ from telegram.ext import ContextTypes
 
 from bark import push, LEVEL_LABELS
 from config import ALLOWED_GROUPS, ADMIN_IDS
-from database import get_member, log_push, is_group_activated
+from database import get_member, log_push, is_group_activated, upsert_known_group
 
 logger = logging.getLogger(__name__)
 
 
+# 已记录过的群组缓存 {chat_id: title}，避免每条群消息都写一次数据库
+_seen_groups: dict[int, str] = {}
+
+
 async def log_group_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """记录群组 ID 到日志，方便配置 ALLOWED_GROUPS 白名单"""
+    """记录群组 ID 到日志，并把群组登记到「群组管理」列表"""
     chat = update.effective_chat
     if chat:
         logger.info(f"群组消息 - 群组: {chat.title} (ID: {chat.id})")
+        title = chat.title or "未知群组"
+        # 首次见到该群或群名变化时才写库
+        if _seen_groups.get(chat.id) != title:
+            if upsert_known_group(chat.id, title):
+                _seen_groups[chat.id] = title
+
+
+def forget_seen_group(chat_id: int):
+    """Bot 离开群组时清除缓存，重新入群后可再次登记"""
+    _seen_groups.pop(chat_id, None)
 
 
 async def handle_mention(update: Update, context: ContextTypes.DEFAULT_TYPE):

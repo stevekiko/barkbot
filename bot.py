@@ -16,6 +16,7 @@ from telegram.ext import (
     CommandHandler,
     MessageHandler,
     CallbackQueryHandler,
+    ChatMemberHandler,
     ConversationHandler,
     filters,
     ContextTypes,
@@ -32,7 +33,10 @@ from handlers.admin import (
     INPUT_USERNAME, INPUT_DISPLAY_NAME, INPUT_BARK_KEY, EDIT_VALUE,
 )
 from handlers.notify import handle_mention, handle_push_callback, log_group_id
-from handlers.group import cmd_activate, cmd_deactivate
+from handlers.group import (
+    cmd_activate, cmd_deactivate,
+    show_group_list, group_callback, track_bot_membership, track_group_migration,
+)
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -173,6 +177,13 @@ def main():
     app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu:(help|back)$"))
     # 成员列表
     app.add_handler(CallbackQueryHandler(show_member_list, pattern=r"^menu:list$"))
+    # 群组管理（已加入的群组列表 / 启用 / 停用 / 退出）
+    app.add_handler(CallbackQueryHandler(show_group_list, pattern=r"^menu:groups$"))
+    app.add_handler(CallbackQueryHandler(group_callback, pattern=r"^grp:"))
+    # Bot 自身入群 / 退群事件 — 维护已加入群组列表
+    app.add_handler(ChatMemberHandler(track_bot_membership, ChatMemberHandler.MY_CHAT_MEMBER))
+    # 普通群升级为超级群 — 迁移群组记录
+    app.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, track_group_migration))
     # 测试推送入口
     app.add_handler(CallbackQueryHandler(test_select_member, pattern=r"^menu:test$"))
 
@@ -197,7 +208,9 @@ def main():
 
     logger.info("BarkBot 已启动")
     # drop_pending_updates=True: 启动时丢弃积压消息，避免重启后连环处理旧消息
-    app.run_polling(drop_pending_updates=True)
+    # 显式订阅全部更新类型：Telegram 会记住上一次设置的 allowed_updates，
+    # 若被 webhook 改成只收消息，不指定的话按钮回调（callback_query）会一直收不到
+    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":

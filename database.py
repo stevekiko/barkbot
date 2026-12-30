@@ -4,6 +4,8 @@
 表结构：
   - members:  成员信息（用户名、显示名、Bark Key 等）
   - push_log: 推送记录（目标、级别、发送人、时间）
+  - activated_groups: 已激活（启用推送）的群组
+  - known_groups: Bot 当前所在的全部群组（用于群组管理面板）
 """
 
 from __future__ import annotations
@@ -48,6 +50,12 @@ def init_db():
             chat_id INTEGER PRIMARY KEY,
             title TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS known_groups (
+            chat_id INTEGER PRIMARY KEY,
+            title TEXT,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
     """)
     conn.commit()
@@ -200,3 +208,65 @@ def is_group_activated(chat_id: int) -> bool:
         logger.error(f"is_group_activated 异常: {e}")
         return False
 
+
+def upsert_known_group(chat_id: int, title: str) -> bool:
+    """记录 Bot 所在的群组（已存在则更新群名）"""
+    try:
+        conn = get_conn()
+        conn.execute(
+            "INSERT INTO known_groups (chat_id, title) VALUES (?, ?) "
+            "ON CONFLICT(chat_id) DO UPDATE SET title = excluded.title, updated_at = CURRENT_TIMESTAMP",
+            (chat_id, title),
+        )
+        # 同步更新已激活群组里保存的群名
+        conn.execute("UPDATE activated_groups SET title = ? WHERE chat_id = ?", (title, chat_id))
+        conn.commit()
+        conn.close()
+        return True
+    except Exception as e:
+        logger.error(f"upsert_known_group 异常: {e}")
+        return False
+
+
+def forget_group(chat_id: int) -> bool:
+    """Bot 离开群组后清理：移除群组记录并取消激活"""
+    try:
+        conn = get_conn()
+        conn.execute("DELETE FROM known_groups WHERE chat_id = ?", (chat_id,))
+        conn.execute("DELETE FROM activated_groups WHERE chat_id = ?", (chat_id,))
+        conn.commit()
+        conn.close()
+        return True
+    except Exception as e:
+        logger.error(f"forget_group 异常: {e}")
+        return False
+
+
+def get_all_groups() -> list[dict]:
+    """
+    获取 Bot 所在的全部群组（含激活状态）
+
+    合并 known_groups 与 activated_groups，
+    这样升级前就已激活的群组也会出现在列表里。
+    返回: [{"chat_id": int, "title": str, "activated": bool}, ...]
+    """
+    try:
+        conn = get_conn()
+        rows = conn.execute("""
+            SELECT k.chat_id AS chat_id, k.title AS title,
+                   EXISTS(SELECT 1 FROM activated_groups a WHERE a.chat_id = k.chat_id) AS activated
+            FROM known_groups k
+            UNION
+            SELECT a.chat_id, a.title, 1
+            FROM activated_groups a
+            WHERE a.chat_id NOT IN (SELECT chat_id FROM known_groups)
+            ORDER BY activated DESC, title
+        """).fetchall()
+        conn.close()
+        return [
+            {"chat_id": r["chat_id"], "title": r["title"] or "未知群组", "activated": bool(r["activated"])}
+            for r in rows
+        ]
+    except Exception as e:
+        logger.error(f"get_all_groups 异常: {e}")
+        return []

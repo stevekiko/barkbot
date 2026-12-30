@@ -16,6 +16,9 @@ def main_menu_keyboard():
             InlineKeyboardButton("📋 成员列表", callback_data="menu:list"),
         ],
         [
+            InlineKeyboardButton("👥 群组管理", callback_data="menu:groups"),
+        ],
+        [
             InlineKeyboardButton("🔔 测试推送", callback_data="menu:test"),
             InlineKeyboardButton("ℹ️ 使用帮助", callback_data="menu:help"),
         ],
@@ -31,8 +34,10 @@ HELP_TEXT = (
     "【管理面板（私聊 Bot）】\n"
     "➕ 添加成员 — 分步引导添加\n"
     "📋 成员列表 — 查看 / 修改 / 删除\n"
+    "👥 群组管理 — 查看已加入的群组，启用 / 停用 / 退出\n"
     "🔔 测试推送 — 向成员发送测试通知\n\n"
     "【群组使用】\n"
+    "把 Bot 拉进群后，在「群组管理」里启用（或在群内发送 /add）\n"
     "在群组中 @成员 即可触发推送按钮\n"
     "点击按钮选择通知级别即可推送\n\n"
     "【通知级别说明】\n"
