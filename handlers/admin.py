@@ -7,6 +7,7 @@
 """
 
 import logging
+import re
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
@@ -25,6 +26,16 @@ logger = logging.getLogger(__name__)
 INPUT_USERNAME, INPUT_DISPLAY_NAME, INPUT_BARK_KEY = range(3)
 # 会话状态常量 — 编辑成员流程
 EDIT_VALUE = 10
+
+# 可修改的字段：字段名 -> (图标, 中文名)
+EDIT_FIELDS = {
+    "display_name": ("📝", "显示名称"),
+    "telegram_username": ("🔗", "Telegram 用户名"),
+    "bark_key": ("🔑", "Bark Key"),
+}
+
+# Telegram 用户名格式：字母开头，仅含字母、数字、下划线，4~32 位
+USERNAME_PATTERN = re.compile(r"[a-z][a-z0-9_]{3,31}")
 
 
 def is_admin(user_id: int) -> bool:
@@ -230,8 +241,9 @@ async def edit_member_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=InlineKeyboardMarkup([
             [
                 InlineKeyboardButton("📝 修改名称", callback_data="editfield:display_name"),
-                InlineKeyboardButton("🔑 修改 Bark Key", callback_data="editfield:bark_key"),
+                InlineKeyboardButton("🔗 修改用户名", callback_data="editfield:telegram_username"),
             ],
+            [InlineKeyboardButton("🔑 修改 Bark Key", callback_data="editfield:bark_key")],
             [InlineKeyboardButton("⬅️ 返回列表", callback_data="menu:list")],
         ]),
     )
@@ -244,11 +256,13 @@ async def edit_select_field(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
 
     field = query.data.split(":")[1]
+    if field not in EDIT_FIELDS:
+        return EDIT_VALUE
     context.user_data["edit_field"] = field
-    label = "显示名称" if field == "display_name" else "Bark Key"
-    emoji = "📝" if field == "display_name" else "🔑"
+    emoji, label = EDIT_FIELDS[field]
+    hint = "（不含 @）" if field == "telegram_username" else ""
     await query.edit_message_text(
-        f"{emoji} 请输入新的{label}：",
+        f"{emoji} 请输入新的{label}{hint}：",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("❌ 取消", callback_data="conv:cancel")]
         ]),
@@ -259,18 +273,44 @@ async def edit_select_field(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def edit_input_value(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """编辑成员 — 接收新值，更新数据库，结束会话"""
     value = update.message.text.strip()
-    username = context.user_data.pop("edit_username", "")
-    field = context.user_data.pop("edit_field", "")
+    username = context.user_data.get("edit_username", "")
+    field = context.user_data.get("edit_field", "")
+
+    # 用户名需校验格式和重复，不通过时留在当前步骤重新输入
+    if username and field == "telegram_username":
+        value = value.lstrip("@").lower()
+        error = None
+        if not USERNAME_PATTERN.fullmatch(value):
+            error = "⚠️ 用户名格式不正确（字母开头，仅含字母、数字、下划线，4~32 位），请重新输入："
+        elif value == username:
+            error = "⚠️ 新用户名与当前相同，请重新输入："
+        elif get_member(value):
+            error = f"⚠️ @{value} 已被其他成员使用，请重新输入："
+        if error:
+            await update.message.reply_text(
+                error,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("❌ 取消", callback_data="conv:cancel")]
+                ]),
+            )
+            return EDIT_VALUE
+
+    context.user_data.pop("edit_username", None)
+    context.user_data.pop("edit_field", None)
 
     if not value or not username or not field:
         await update.message.reply_text("⚠️ 操作失败，请重试")
         return ConversationHandler.END
 
-    label = "显示名称" if field == "display_name" else "Bark Key"
+    label = EDIT_FIELDS[field][1]
 
     if update_member(username, field, value):
+        if field == "telegram_username":
+            text = f"✅ 用户名已更新：@{username} → @{value}"
+        else:
+            text = f"✅ 已更新 @{username} 的{label}"
         await update.message.reply_text(
-            f"✅ 已更新 @{username} 的{label}",
+            text,
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("📋 返回列表", callback_data="menu:list"),
                  InlineKeyboardButton("⬅️ 主菜单", callback_data="menu:back")]

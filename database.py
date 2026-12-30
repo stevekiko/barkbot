@@ -130,14 +130,16 @@ def update_member(username: str, field: str, value: str) -> bool:
     更新成员信息
 
     参数:
-        field: 允许修改的字段（display_name 或 bark_key）
+        field: 允许修改的字段（display_name、telegram_username 或 bark_key）
         value: 新值
 
     返回: True 更新成功，False 失败
     """
     # 白名单校验，防止 SQL 注入
-    if field not in ("display_name", "bark_key"):
+    if field not in ("display_name", "telegram_username", "bark_key"):
         return False
+    if field == "telegram_username":
+        value = value.lower()  # 用户名统一小写存储，与查询保持一致
     try:
         conn = get_conn()
         cursor = conn.execute(

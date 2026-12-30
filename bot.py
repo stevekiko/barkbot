@@ -142,7 +142,7 @@ def main():
     )
 
     # ── 会话：编辑成员信息 ──
-    # 流程：点击"编辑" → 选择字段（名称/Bark Key） → 输入新值
+    # 流程：点击"编辑" → 选择字段（名称/用户名/Bark Key） → 输入新值
     edit_conv = ConversationHandler(
         entry_points=[CallbackQueryHandler(edit_member_menu, pattern=r"^edit:")],
         states={
