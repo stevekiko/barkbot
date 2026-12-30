@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -76,6 +77,10 @@ func TestEscalateToCriticalThenAck(t *testing.T) {
 	e := newEscalationTest(t)
 	e.advance(2 * time.Minute)
 	e.expectLevels("active")
+	p, _ := e.store.Push(1)
+	if text := e.waitingStatus(p, "N"); !strings.Contains(text, "每 3 分钟未确认自动升一级") {
+		t.Errorf("缺少升级说明: %s", text)
+	}
 	if calls := e.advance(time.Minute); !hasCall(calls, "14:03 未确认，自动升级为 ⚡ 优先") || !hasCall(calls, "14:06 前未确认将自动升级为 🚨 紧急") {
 		t.Errorf("升级后的消息不对: %v", calls)
 	}
@@ -151,7 +156,7 @@ func TestEscalationAborts(t *testing.T) {
 				e.cfg.EscalateAfter = 0
 				e.store.db.Exec(`DELETE FROM pushes`)
 				e.levels = nil
-				if calls := e.click(userID, "sender", "push:alice:1"); !hasCall(calls, "等待对方确认") || hasCall(calls, "自动升级") {
+				if calls := e.click(userID, "sender", "push:alice:1"); !hasCall(calls, "等待 N 确认") || hasCall(calls, "升级") {
 					t.Errorf("关闭后不应提示升级: %v", calls)
 				}
 			} else {

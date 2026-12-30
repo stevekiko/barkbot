@@ -36,10 +36,16 @@ func pushText(p Push, memberName, status string) string {
 	return text + "\n\n" + status
 }
 
-func waitingStatus(p Push) string {
-	status := "⏳ 等待对方确认"
+// waitingStatus 等待确认时的状态，会继续升级时附上规则说明
+func (a *App) waitingStatus(p Push, memberName string) string {
+	status := fmt.Sprintf("⏳ 等待 %s 确认", memberName)
 	if p.escalating() {
-		status += fmt.Sprintf("，%s 前未确认将自动升级为 %s", p.NextAt.Format("15:04"), levelLabels[p.Level+1])
+		status += fmt.Sprintf("，%s 前未确认将自动升级为 %s\n\n"+
+			"ℹ️ 升级说明\n"+
+			"• 每 %d 分钟未确认自动升一级：普通 → 优先 → 紧急\n"+
+			"• 升到紧急会绕过静音，以最大音量持续响铃\n"+
+			"• %s 点「我已收到」后不再升级",
+			p.NextAt.Format("15:04"), levelLabels[p.Level+1], int(a.cfg.EscalateAfter.Minutes()), memberName)
 	}
 	if p.Note != "" {
 		status = p.Note + "\n" + status
@@ -76,7 +82,7 @@ func (a *App) trackPush(ctx context.Context, q *models.CallbackQuery, m Member, 
 		// 推送已经发出，登记失败时只是不能确认和升级
 		return a.edit(ctx, q, pushText(p, m.DisplayName, "⚠️ 登记失败，本次无法确认和自动升级"), nil)
 	}
-	err := a.editPush(ctx, p, m.DisplayName, waitingStatus(p), pushKeyboard(p))
+	err := a.editPush(ctx, p, m.DisplayName, a.waitingStatus(p, m.DisplayName), pushKeyboard(p))
 	if err != nil && p.escalating() {
 		// 按钮没能显示出来，对方无法确认，不能放任它自动升级
 		p.NextAt = time.Time{}
@@ -129,7 +135,7 @@ func (a *App) onAckCallback(ctx context.Context, q *models.CallbackQuery, action
 		}
 		p.NextAt = time.Time{}
 		p.Note = fmt.Sprintf("🔕 %s 已停止自动升级 %s", fullName(q.From), now)
-		status, kb = waitingStatus(p), pushKeyboard(p)
+		status, kb = a.waitingStatus(p, m.DisplayName), pushKeyboard(p)
 	}
 
 	// 先保存再更新界面：即使界面更新失败，也不会继续升级
@@ -199,7 +205,7 @@ func (a *App) escalateOnce(ctx context.Context, p *Push) error {
 	}
 	stop := func(reason string) error {
 		p.NextAt, p.Note = time.Time{}, "⚠️ 已停止自动升级: "+reason
-		_ = a.editPush(ctx, *p, m.DisplayName, waitingStatus(*p), pushKeyboard(*p))
+		_ = a.editPush(ctx, *p, m.DisplayName, a.waitingStatus(*p, m.DisplayName), pushKeyboard(*p))
 		return errors.New(reason)
 	}
 	if !a.groupEnabled(p.ChatID) {
@@ -233,7 +239,7 @@ func (a *App) escalateOnce(ctx context.Context, p *Push) error {
 	if !a.store.SavePush(*p) {
 		return errors.New("保存失败")
 	}
-	if err := a.editPush(ctx, *p, m.DisplayName, waitingStatus(*p), pushKeyboard(*p)); err != nil {
+	if err := a.editPush(ctx, *p, m.DisplayName, a.waitingStatus(*p, m.DisplayName), pushKeyboard(*p)); err != nil {
 		log.Printf("WARN 更新推送消息失败: %v", err)
 	}
 	if p.Level == levelCritical {
