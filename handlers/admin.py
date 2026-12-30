@@ -464,13 +464,13 @@ async def test_execute(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("⚠️ 该成员已被删除")
         return
 
-    success = await push(member["bark_server"], member["bark_key"], level)
+    error = await push(member["bark_server"], member["bark_key"], level)
     label = LEVEL_LABELS[level]
 
-    if success:
+    if error is None:
         text = f"✅ 推送成功\n\n目标: {member['display_name']}\n级别: {label}"
     else:
-        text = f"❌ 推送失败\n\n目标: {member['display_name']}\n请检查 Bark Key 是否正确"
+        text = f"❌ 推送失败\n\n目标: {member['display_name']}\n原因: {error}"
 
     await query.edit_message_text(
         text,

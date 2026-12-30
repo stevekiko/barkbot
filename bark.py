@@ -7,6 +7,7 @@ Bark 通知级别：
   - critical:      紧急通知，可绕过静音，最大音量响铃
 """
 
+import asyncio
 import logging
 
 import httpx
@@ -48,9 +49,34 @@ LEVEL_LABELS = {
 }
 
 
-async def push(bark_server: str, bark_key: str, level: int) -> bool:
+# 单次请求超时（秒）与重试间隔（秒）：首次失败后最多再试 2 次
+REQUEST_TIMEOUT = 5
+RETRY_DELAYS = (1, 2)
+
+# 推送失败原因（用于界面展示）
+ERR_KEY = "Bark Key 无效或已失效，请检查 Bark Key"
+ERR_NETWORK = "连接 Bark 服务器失败（已自动重试），请稍后再试"
+ERR_SERVER = "Bark 服务器暂时异常（已自动重试），请稍后再试"
+ERR_REJECTED = "Bark 服务器拒绝了请求，请查看日志"
+ERR_UNKNOWN = "推送时发生未知错误，请查看日志"
+
+
+def _check_response(resp: httpx.Response) -> tuple[str | None, bool]:
+    """解析 Bark 响应，返回 (失败原因, 是否值得重试)，成功时失败原因为 None"""
+    if resp.status_code == 200:
+        return None, False
+    # Key 不存在，或设备已卸载 / 重装 Bark 导致令牌失效，重试没有意义
+    detail = resp.text.lower().replace(" ", "")
+    if any(k in detail for k in ("devicetoken", "unregistered")):
+        return ERR_KEY, False
+    if resp.status_code == 429 or resp.status_code >= 500:
+        return ERR_SERVER, True
+    return ERR_REJECTED, False
+
+
+async def push(bark_server: str, bark_key: str, level: int) -> str | None:
     """
-    向指定 Bark 设备发送推送通知
+    向指定 Bark 设备发送推送通知，网络故障或服务器异常时自动重试
 
     参数:
         bark_server: Bark 服务器地址（如 https://api.day.app）
@@ -58,14 +84,29 @@ async def push(bark_server: str, bark_key: str, level: int) -> bool:
         level:       通知级别（1=普通, 2=优先, 3=紧急）
 
     返回:
-        True 推送成功，False 推送失败
+        None 推送成功；失败时返回可直接展示的原因
     """
     params = LEVELS.get(level, LEVELS[1])
     url = f"{bark_server.rstrip('/')}/{bark_key}"
+    attempts = len(RETRY_DELAYS) + 1
+    error = ERR_UNKNOWN
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.post(url, json=params)
-            return resp.status_code == 200
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+            for attempt in range(1, attempts + 1):
+                try:
+                    resp = await client.post(url, json=params)
+                    error, retry = _check_response(resp)
+                    if error is None:
+                        return None
+                    detail = f"HTTP {resp.status_code} {resp.text[:200]}"
+                except httpx.TransportError as e:
+                    error, retry = ERR_NETWORK, True
+                    detail = repr(e)
+                logger.warning(f"Bark 推送失败（第 {attempt}/{attempts} 次）: {detail}")
+                if not retry or attempt == attempts:
+                    break
+                await asyncio.sleep(RETRY_DELAYS[attempt - 1])
     except Exception as e:
-        logger.error(f"Bark 推送异常: {e}")
-        return False
+        logger.error(f"Bark 推送异常: {e!r}")
+        return ERR_UNKNOWN
+    return error

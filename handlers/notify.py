@@ -64,14 +64,11 @@ async def handle_mention(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_allowed:
         return
 
-    # 从消息实体中提取所有 @提醒
-    mentions = set()
-    if message.entities:
-        for entity in message.entities:
-            if entity.type == "mention":
-                # 去掉 @ 前缀，转小写
-                username = message.text[entity.offset + 1 : entity.offset + entity.length].lower()
-                mentions.add(username)
+    # 提取文字消息中的所有 @提醒（图片等媒体的说明文字不触发）
+    # 实体偏移按 UTF-16 计算，用库方法解析，避免 @ 前有 emoji 时截错
+    found = message.parse_entities(["mention"])
+    # 去掉 @ 前缀，转小写
+    mentions = {name[1:].lower() for name in found.values()}
 
     if not mentions:
         return
@@ -195,10 +192,10 @@ async def _do_push(query, context, username, level):
         await query.edit_message_text(f"⚠️ @{username} 已被移除")
         return
 
-    success = await push(member["bark_server"], member["bark_key"], level)
+    error = await push(member["bark_server"], member["bark_key"], level)
     label = LEVEL_LABELS[level]
 
-    if success:
+    if error is None:
         # 记录推送日志
         log_push(username, level, query.from_user.id)
         sender_name = query.from_user.full_name or query.from_user.username or "未知"
@@ -223,7 +220,7 @@ async def _do_push(query, context, username, level):
         await query.edit_message_text(
             f"❌ 推送失败\n\n"
             f"目标: {member['display_name']}\n"
-            f"请检查 Bark Key 是否正确"
+            f"原因: {error}"
         )
 
 
