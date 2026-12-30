@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 )
@@ -15,6 +16,7 @@ type Config struct {
 	AdminIDs      []int64 // 管理员 Telegram User ID，保持配置顺序
 	DBPath        string
 	AllowedGroups map[int64]bool // 固定启用的群组白名单
+	EscalateAfter time.Duration  // 推送未确认多久后自动升级，0 表示关闭
 }
 
 func loadConfig() (Config, error) {
@@ -43,6 +45,13 @@ func loadConfig() (Config, error) {
 	for _, id := range groups {
 		cfg.AllowedGroups[id] = true
 	}
+	minutes := 3
+	if raw := strings.TrimSpace(os.Getenv("ESCALATE_MINUTES")); raw != "" {
+		if minutes, err = strconv.Atoi(raw); err != nil || minutes < 0 || minutes > 60 {
+			return cfg, fmt.Errorf("ESCALATE_MINUTES 配置有误: %q，应为 0~60 的整数", raw)
+		}
+	}
+	cfg.EscalateAfter = time.Duration(minutes) * time.Minute
 	return cfg, nil
 }
 

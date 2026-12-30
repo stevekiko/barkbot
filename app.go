@@ -35,6 +35,8 @@ type App struct {
 	sessions sessions
 	queue    chatQueue
 
+	escalatingIDs sync.Map // 已排队等待升级的推送 ID，避免重复排队
+
 	seenMu sync.Mutex
 	seen   map[int64]string // 已登记过的群组 {chat_id: 群名}，避免每条群消息都写库
 }
@@ -80,6 +82,7 @@ func (a *App) run(ctx context.Context) error {
 	}
 
 	log.Printf("INFO BarkBot 已启动 (@%s)", a.username)
+	go a.escalationLoop(ctx)
 	a.tg.Start(ctx)
 
 	log.Print("INFO 正在退出，等待进行中的操作完成")
@@ -175,6 +178,8 @@ func (a *App) onCallback(ctx context.Context, q *models.CallbackQuery) error {
 	switch action {
 	case "push", "critical_yes", "critical_no":
 		return a.onPushCallback(ctx, q, action, arg)
+	case "ack", "hold":
+		return a.onAckCallback(ctx, q, action, arg)
 	}
 
 	// 以下均为管理面板操作
@@ -282,6 +287,15 @@ func (a *App) isAdmin(userID int64) bool { return slices.Contains(a.cfg.AdminIDs
 
 func isGroup(c models.Chat) bool {
 	return c.Type == models.ChatTypeGroup || c.Type == models.ChatTypeSupergroup
+}
+
+// groupEnabled 群组是否启用推送：.env 白名单固定启用，其余需先激活
+func (a *App) groupEnabled(chatID int64) bool {
+	return a.cfg.AllowedGroups[chatID] || a.store.IsGroupActivated(chatID)
+}
+
+func fullName(u models.User) string {
+	return strings.TrimSpace(u.FirstName + " " + u.LastName)
 }
 
 func groupTitle(c models.Chat) string {

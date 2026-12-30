@@ -21,8 +21,7 @@ func (a *App) onMention(ctx context.Context, m *models.Message) error {
 	if len(usernames) == 0 {
 		return nil
 	}
-	// .env 白名单固定启用，其余群组需先激活
-	if !a.cfg.AllowedGroups[m.Chat.ID] && !a.store.IsGroupActivated(m.Chat.ID) {
+	if !a.groupEnabled(m.Chat.ID) {
 		return nil
 	}
 
@@ -117,35 +116,46 @@ func (a *App) doPush(ctx context.Context, q *models.CallbackQuery, username stri
 	if !ok {
 		return a.edit(ctx, q, fmt.Sprintf("⚠️ @%s 已被移除", username), nil)
 	}
+	// 连点按钮时，排在后面的点击不再重复推送
+	if a.store.HasPush(callbackMessage(q)) {
+		return nil
+	}
 	if err := a.bark.Push(ctx, m, level); err != nil {
 		return a.edit(ctx, q, fmt.Sprintf("❌ 推送失败\n\n目标: %s\n原因: %v", m.DisplayName, err), nil)
 	}
 
 	a.store.LogPush(username, level, q.From.ID)
-	sender := strings.TrimSpace(q.From.FirstName + " " + q.From.LastName)
-	err := a.edit(ctx, q, fmt.Sprintf("✅ 通知已发送\n\n📨 %s → %s\n👤 发送人: %s\n🕐 %s",
-		levelLabels[level], m.DisplayName, sender, a.now().Format("15:04")), nil)
+	sender := fullName(q.From)
+	err := a.trackPush(ctx, q, m, level, sender)
 
 	// 即使群内消息更新失败，紧急推送也要留下记录
 	if level == levelCritical {
-		a.notifyAdmins(ctx, q, m, sender)
+		a.notifyAdmins(ctx, m, fmt.Sprintf("%s (ID: %d)", sender, q.From.ID), callbackChatTitle(q))
 	}
 	return err
 }
 
 // notifyAdmins 紧急推送后私聊通知所有管理员
-func (a *App) notifyAdmins(ctx context.Context, q *models.CallbackQuery, m Member, sender string) {
-	chatTitle := unknownGroup
-	if q.Message.Message != nil {
-		chatTitle = groupTitle(q.Message.Message.Chat)
-	} else if q.Message.InaccessibleMessage != nil {
-		chatTitle = groupTitle(q.Message.InaccessibleMessage.Chat)
+func (a *App) notifyAdmins(ctx context.Context, m Member, sender, chatTitle string) {
+	if chatTitle == "" {
+		chatTitle = unknownGroup
 	}
-	text := fmt.Sprintf("🚨 紧急推送记录\n\n👤 发送人: %s (ID: %d)\n🎯 目标: %s (@%s)\n💬 群组: %s\n🕐 时间: %s",
-		sender, q.From.ID, m.DisplayName, m.Username, chatTitle, a.now().Format("2006-01-02 15:04:05"))
+	text := fmt.Sprintf("🚨 紧急推送记录\n\n👤 发送人: %s\n🎯 目标: %s (@%s)\n💬 群组: %s\n🕐 时间: %s",
+		sender, m.DisplayName, m.Username, chatTitle, a.now().Format("2006-01-02 15:04:05"))
 	for _, id := range a.cfg.AdminIDs {
 		if _, err := a.tg.SendMessage(ctx, &bot.SendMessageParams{ChatID: id, Text: text}); err != nil {
 			log.Printf("WARN 无法通知管理员 %d: %v", id, err)
 		}
 	}
+}
+
+// callbackChatTitle 按钮所在群的名称
+func callbackChatTitle(q *models.CallbackQuery) string {
+	switch {
+	case q.Message.Message != nil:
+		return q.Message.Message.Chat.Title
+	case q.Message.InaccessibleMessage != nil:
+		return q.Message.InaccessibleMessage.Chat.Title
+	}
+	return ""
 }

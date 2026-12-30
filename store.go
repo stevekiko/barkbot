@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/url"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -18,10 +19,27 @@ const (
 
 // Member 成员信息
 type Member struct {
+	ID          int64
 	Username    string // Telegram 用户名（小写，不含 @）
 	DisplayName string
 	BarkKey     string
 	BarkServer  string
+}
+
+// Push 一次群内推送及其确认状态
+type Push struct {
+	ID         int64
+	MemberID   int64
+	ChatID     int64
+	MessageID  int
+	SenderID   int64
+	SenderName string
+	Level      int       // 当前级别
+	History    string    // 发送时间和历次升级记录（用于展示）
+	Note       string    // 最近一次异常或停止说明（用于展示）
+	Acked      bool      // 对方已确认
+	NextAt     time.Time // 下一次自动升级的时间，零值表示不再升级
+	CreatedAt  time.Time
 }
 
 // Group Bot 所在的群组
@@ -62,6 +80,20 @@ CREATE TABLE IF NOT EXISTS known_groups (
     chat_id INTEGER PRIMARY KEY,
     title TEXT,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS pushes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    member_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    sender_id INTEGER NOT NULL,
+    sender_name TEXT NOT NULL,
+    level INTEGER NOT NULL,
+    history TEXT NOT NULL,
+    note TEXT NOT NULL,
+    acked INTEGER NOT NULL,
+    next_at INTEGER NOT NULL,        -- 下一次自动升级的时间（Unix 秒），0 表示不再升级
+    created_at INTEGER NOT NULL      -- Unix 秒
 );`
 
 func openStore(path string) (*Store, error) {
@@ -109,10 +141,10 @@ func (s *Store) inTx(op string, fn func(tx *sql.Tx) error) bool {
 
 // ──────────────── 成员 ────────────────
 
-const memberColumns = `telegram_username, display_name, bark_key, COALESCE(NULLIF(bark_server, ''), '` + defaultBarkServer + `')`
+const memberColumns = `id, telegram_username, display_name, bark_key, COALESCE(NULLIF(bark_server, ''), '` + defaultBarkServer + `')`
 
 func scanMember(row interface{ Scan(...any) error }) (m Member, err error) {
-	err = row.Scan(&m.Username, &m.DisplayName, &m.BarkKey, &m.BarkServer)
+	err = row.Scan(&m.ID, &m.Username, &m.DisplayName, &m.BarkKey, &m.BarkServer)
 	return m, err
 }
 
@@ -132,8 +164,16 @@ func (s *Store) RemoveMember(username string) bool {
 
 // Member 按用户名查询成员，不存在返回 false
 func (s *Store) Member(username string) (Member, bool) {
-	m, err := scanMember(s.db.QueryRow(
-		`SELECT `+memberColumns+` FROM members WHERE telegram_username = ?`, strings.ToLower(username)))
+	return s.memberWhere("telegram_username = ?", strings.ToLower(username))
+}
+
+// MemberByID 按 ID 查询成员，改用户名后仍能找到
+func (s *Store) MemberByID(id int64) (Member, bool) {
+	return s.memberWhere("id = ?", id)
+}
+
+func (s *Store) memberWhere(cond string, arg any) (Member, bool) {
+	m, err := scanMember(s.db.QueryRow(`SELECT `+memberColumns+` FROM members WHERE `+cond, arg))
 	if err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
 			log.Printf("ERROR Member 异常: %v", err)
@@ -191,6 +231,102 @@ func (s *Store) UpdateMember(username, field, value string) bool {
 // LogPush 记录一次成功的推送
 func (s *Store) LogPush(target string, level int, senderID int64) {
 	s.exec("LogPush", `INSERT INTO push_log (target_username, level, sender_id) VALUES (?, ?, ?)`, target, level, senderID)
+}
+
+// ──────────────── 推送确认 ────────────────
+
+const pushColumns = `id, member_id, chat_id, message_id, sender_id, sender_name, level, history, note, acked, next_at, created_at`
+
+func scanPush(row interface{ Scan(...any) error }) (p Push, err error) {
+	var nextAt, createdAt int64
+	err = row.Scan(&p.ID, &p.MemberID, &p.ChatID, &p.MessageID, &p.SenderID, &p.SenderName,
+		&p.Level, &p.History, &p.Note, &p.Acked, &nextAt, &createdAt)
+	if nextAt != 0 {
+		p.NextAt = time.Unix(nextAt, 0)
+	}
+	p.CreatedAt = time.Unix(createdAt, 0)
+	return p, err
+}
+
+func unixOrZero(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.Unix()
+}
+
+// AddPush 登记一次推送，成功后写入 p.ID
+func (s *Store) AddPush(p *Push) bool {
+	res, err := s.db.Exec(`INSERT INTO pushes
+		(member_id, chat_id, message_id, sender_id, sender_name, level, history, note, acked, next_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.MemberID, p.ChatID, p.MessageID, p.SenderID, p.SenderName, p.Level, p.History, p.Note, p.Acked,
+		unixOrZero(p.NextAt), p.CreatedAt.Unix())
+	if err == nil {
+		p.ID, err = res.LastInsertId()
+	}
+	if err != nil {
+		log.Printf("ERROR AddPush 异常: %v", err)
+	}
+	return err == nil
+}
+
+// SavePush 保存推送的级别、记录和确认状态
+func (s *Store) SavePush(p Push) bool {
+	n, ok := s.exec("SavePush", `UPDATE pushes SET level = ?, history = ?, note = ?, acked = ?, next_at = ? WHERE id = ?`,
+		p.Level, p.History, p.Note, p.Acked, unixOrZero(p.NextAt), p.ID)
+	return ok && n > 0
+}
+
+func (s *Store) Push(id int64) (Push, bool) {
+	p, err := scanPush(s.db.QueryRow(`SELECT `+pushColumns+` FROM pushes WHERE id = ?`, id))
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		log.Printf("ERROR Push 异常: %v", err)
+	}
+	return p, err == nil
+}
+
+// HasPush 该消息上是否已经发出过推送
+func (s *Store) HasPush(chatID int64, messageID int) bool {
+	var exists bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pushes WHERE chat_id = ? AND message_id = ?)`, chatID, messageID).Scan(&exists); err != nil {
+		log.Printf("ERROR HasPush 异常: %v", err)
+	}
+	return exists
+}
+
+// DuePushes 到期需要升级的推送
+func (s *Store) DuePushes(now time.Time) []Push {
+	rows, err := s.db.Query(`SELECT `+pushColumns+` FROM pushes WHERE next_at > 0 AND next_at <= ? ORDER BY next_at`, now.Unix())
+	if err != nil {
+		log.Printf("ERROR DuePushes 异常: %v", err)
+		return nil
+	}
+	defer rows.Close()
+	var due []Push
+	for rows.Next() {
+		p, err := scanPush(rows)
+		if err != nil {
+			log.Printf("ERROR DuePushes 异常: %v", err)
+			return nil
+		}
+		due = append(due, p)
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("ERROR DuePushes 异常: %v", err)
+		return nil
+	}
+	return due
+}
+
+// PostponePushes 把早于 t 的升级时间推迟到 t
+func (s *Store) PostponePushes(t time.Time) {
+	s.exec("PostponePushes", `UPDATE pushes SET next_at = ? WHERE next_at > 0 AND next_at < ?`, t.Unix(), t.Unix())
+}
+
+// PrunePushes 清理早于 t 的推送确认记录（不影响 push_log）
+func (s *Store) PrunePushes(t time.Time) {
+	s.exec("PrunePushes", `DELETE FROM pushes WHERE created_at < ?`, t.Unix())
 }
 
 // ──────────────── 群组 ────────────────
