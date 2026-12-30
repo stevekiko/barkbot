@@ -20,20 +20,20 @@ Telegram Bot，通过 [Bark](https://github.com/Finb/Bark) 向 iOS 设备推送�
 
 ```
 barkbot/
-├── bot.py              # 入口，注册 handler 和全局错误处理
-├── config.py           # 读取 .env 配置
-├── database.py         # SQLite 数据库操作
-├── bark.py             # Bark 推送 API 调用
-├── handlers/
-│   ├── start.py        # /start 命令和主菜单
-│   ├── admin.py        # 成员管理（增删改查、测试推送）
-│   └── notify.py       # 群组 @提醒 和推送回调
+├── main.go             # 入口
+├── config.go           # 读取 .env 配置
+├── app.go              # 更新路由、错误处理、分步输入会话、按聊天排队
+├── menu.go             # /start 命令和主菜单
+├── members.go          # 成员管理（增删改查、测试推送）
+├── groups.go           # 群组管理（/add、/del 和管理面板）
+├── notify.go           # 群组 @提醒 和推送回调
+├── bark.go             # Bark 推送 API 调用（含失败重试）
+├── store.go            # SQLite 数据库操作
+├── app_test.go         # 自动测试
 ├── Dockerfile
 ├── docker-compose.yml
 ├── deploy.sh           # 一键部署脚本
-├── requirements.txt
-├── .env.example
-└── .dockerignore
+└── .env.example
 ```
 
 ## 部署
@@ -125,10 +125,16 @@ docker compose up -d --build
 | ⚡ 优先 | timeSensitive | 突破专注模式 | sound: multiwayinvitation |
 | 🚨 紧急 | critical | 绕过静音，最大音量响铃 | volume: 10, call: 1, sound: alarm |
 
+## 开发
+
+```bash
+go test -race ./...   # 运行测试
+go run .              # 本地运行（读取当前目录的 .env）
+```
+
 ## 技术栈
 
-- Python 3.11
-- [python-telegram-bot](https://github.com/python-telegram-bot/python-telegram-bot) 20.x
-- [httpx](https://github.com/encode/httpx) — 异步 HTTP 请求
-- SQLite — 数据存储
+- Go 1.26
+- [go-telegram/bot](https://github.com/go-telegram/bot) — Telegram Bot API
+- [modernc.org/sqlite](https://gitlab.com/cznic/sqlite) — 纯 Go 实现的 SQLite，无需 CGO
 - Docker — 容器化部署

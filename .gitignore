@@ -2,6 +2,6 @@
 *.db
 *.db-shm
 *.db-wal
-__pycache__/
-*.pyc
+/barkbot
 data/
+.bak-*/

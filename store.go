@@ -1,0 +1,281 @@
+package main
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"log"
+	"net/url"
+	"strings"
+
+	_ "modernc.org/sqlite"
+)
+
+const (
+	defaultBarkServer = "https://api.day.app"
+	unknownGroup      = "未知群组"
+)
+
+// Member 成员信息
+type Member struct {
+	Username    string // Telegram 用户名（小写，不含 @）
+	DisplayName string
+	BarkKey     string
+	BarkServer  string
+}
+
+// Group Bot 所在的群组
+type Group struct {
+	ChatID    int64
+	Title     string
+	Activated bool
+}
+
+// Store SQLite 存储。
+// 出错时记录日志并返回零值，由界面层给出提示。
+type Store struct {
+	db *sql.DB
+}
+
+const schema = `
+CREATE TABLE IF NOT EXISTS members (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    telegram_username TEXT UNIQUE NOT NULL,  -- Telegram 用户名（小写）
+    display_name TEXT NOT NULL,              -- 显示名称
+    bark_key TEXT NOT NULL,                  -- Bark 推送 Key
+    bark_server TEXT DEFAULT 'https://api.day.app',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS push_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_username TEXT NOT NULL,   -- 推送目标用户名
+    level INTEGER NOT NULL,          -- 通知级别（1/2/3）
+    sender_id INTEGER,               -- 发送人 Telegram ID
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS activated_groups (
+    chat_id INTEGER PRIMARY KEY,
+    title TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS known_groups (
+    chat_id INTEGER PRIMARY KEY,
+    title TEXT,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);`
+
+func openStore(path string) (*Store, error) {
+	dsn := "file:" + (&url.URL{Path: path}).EscapedPath() + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1) // SQLite 单写者，串行访问避免锁冲突
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("初始化数据库 %s 失败: %w", path, err)
+	}
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+// exec 执行写操作，返回受影响的行数
+func (s *Store) exec(op, query string, args ...any) (int64, bool) {
+	res, err := s.db.Exec(query, args...)
+	if err != nil {
+		log.Printf("ERROR %s 异常: %v", op, err)
+		return 0, false
+	}
+	n, _ := res.RowsAffected()
+	return n, true
+}
+
+// inTx 在一个事务里依次执行多条写操作
+func (s *Store) inTx(op string, fn func(tx *sql.Tx) error) bool {
+	tx, err := s.db.Begin()
+	if err == nil {
+		if err = fn(tx); err == nil {
+			err = tx.Commit()
+		} else {
+			_ = tx.Rollback()
+		}
+	}
+	if err != nil {
+		log.Printf("ERROR %s 异常: %v", op, err)
+	}
+	return err == nil
+}
+
+// ──────────────── 成员 ────────────────
+
+const memberColumns = `telegram_username, display_name, bark_key, COALESCE(NULLIF(bark_server, ''), '` + defaultBarkServer + `')`
+
+func scanMember(row interface{ Scan(...any) error }) (m Member, err error) {
+	err = row.Scan(&m.Username, &m.DisplayName, &m.BarkKey, &m.BarkServer)
+	return m, err
+}
+
+// AddMember 添加成员，用户名已存在时返回 false
+func (s *Store) AddMember(username, displayName, barkKey string) bool {
+	n, ok := s.exec("AddMember",
+		`INSERT INTO members (telegram_username, display_name, bark_key, bark_server)
+		 VALUES (?, ?, ?, ?) ON CONFLICT(telegram_username) DO NOTHING`,
+		strings.ToLower(username), displayName, barkKey, defaultBarkServer)
+	return ok && n > 0
+}
+
+func (s *Store) RemoveMember(username string) bool {
+	n, ok := s.exec("RemoveMember", `DELETE FROM members WHERE telegram_username = ?`, strings.ToLower(username))
+	return ok && n > 0
+}
+
+// Member 按用户名查询成员，不存在返回 false
+func (s *Store) Member(username string) (Member, bool) {
+	m, err := scanMember(s.db.QueryRow(
+		`SELECT `+memberColumns+` FROM members WHERE telegram_username = ?`, strings.ToLower(username)))
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			log.Printf("ERROR Member 异常: %v", err)
+		}
+		return Member{}, false
+	}
+	return m, true
+}
+
+// Members 全部成员，按添加时间排序
+func (s *Store) Members() []Member {
+	rows, err := s.db.Query(`SELECT ` + memberColumns + ` FROM members ORDER BY created_at, id`)
+	if err != nil {
+		log.Printf("ERROR Members 异常: %v", err)
+		return nil
+	}
+	defer rows.Close()
+	var members []Member
+	for rows.Next() {
+		m, err := scanMember(rows)
+		if err != nil {
+			log.Printf("ERROR Members 异常: %v", err)
+			return nil
+		}
+		members = append(members, m)
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("ERROR Members 异常: %v", err)
+		return nil
+	}
+	return members
+}
+
+// 可修改的成员字段（同时是列名白名单，防止 SQL 注入）
+const (
+	fieldDisplayName = "display_name"
+	fieldUsername    = "telegram_username"
+	fieldBarkKey     = "bark_key"
+)
+
+// UpdateMember 更新成员的单个字段
+func (s *Store) UpdateMember(username, field, value string) bool {
+	switch field {
+	case fieldDisplayName, fieldBarkKey:
+	case fieldUsername:
+		value = strings.ToLower(value) // 用户名统一小写存储，与查询保持一致
+	default:
+		return false
+	}
+	n, ok := s.exec("UpdateMember",
+		`UPDATE members SET `+field+` = ? WHERE telegram_username = ?`, value, strings.ToLower(username))
+	return ok && n > 0
+}
+
+// LogPush 记录一次成功的推送
+func (s *Store) LogPush(target string, level int, senderID int64) {
+	s.exec("LogPush", `INSERT INTO push_log (target_username, level, sender_id) VALUES (?, ?, ?)`, target, level, senderID)
+}
+
+// ──────────────── 群组 ────────────────
+
+func (s *Store) ActivateGroup(chatID int64, title string) bool {
+	_, ok := s.exec("ActivateGroup", `INSERT OR REPLACE INTO activated_groups (chat_id, title) VALUES (?, ?)`, chatID, title)
+	return ok
+}
+
+func (s *Store) DeactivateGroup(chatID int64) bool {
+	n, ok := s.exec("DeactivateGroup", `DELETE FROM activated_groups WHERE chat_id = ?`, chatID)
+	return ok && n > 0
+}
+
+func (s *Store) IsGroupActivated(chatID int64) bool {
+	var on bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM activated_groups WHERE chat_id = ?)`, chatID).Scan(&on); err != nil {
+		log.Printf("ERROR IsGroupActivated 异常: %v", err)
+	}
+	return on
+}
+
+// UpsertKnownGroup 登记 Bot 所在的群组，已存在则更新群名
+func (s *Store) UpsertKnownGroup(chatID int64, title string) bool {
+	return s.inTx("UpsertKnownGroup", func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO known_groups (chat_id, title) VALUES (?, ?)
+			ON CONFLICT(chat_id) DO UPDATE SET title = excluded.title, updated_at = CURRENT_TIMESTAMP`, chatID, title); err != nil {
+			return err
+		}
+		// 同步更新已激活群组里保存的群名
+		_, err := tx.Exec(`UPDATE activated_groups SET title = ? WHERE chat_id = ?`, title, chatID)
+		return err
+	})
+}
+
+// ForgetGroup 移除群组记录并取消激活
+func (s *Store) ForgetGroup(chatID int64) bool {
+	return s.inTx("ForgetGroup", func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`DELETE FROM known_groups WHERE chat_id = ?`, chatID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`DELETE FROM activated_groups WHERE chat_id = ?`, chatID)
+		return err
+	})
+}
+
+// Groups Bot 所在的全部群组。
+// 合并 known_groups 与 activated_groups，很早以前激活、未登记过的群组也会列出。
+func (s *Store) Groups() []Group {
+	rows, err := s.db.Query(`
+		SELECT k.chat_id AS chat_id, COALESCE(NULLIF(k.title, ''), '` + unknownGroup + `') AS title,
+		       EXISTS(SELECT 1 FROM activated_groups a WHERE a.chat_id = k.chat_id) AS activated
+		FROM known_groups k
+		UNION
+		SELECT a.chat_id, COALESCE(NULLIF(a.title, ''), '` + unknownGroup + `'), 1
+		FROM activated_groups a
+		WHERE a.chat_id NOT IN (SELECT chat_id FROM known_groups)
+		ORDER BY activated DESC, title`)
+	if err != nil {
+		log.Printf("ERROR Groups 异常: %v", err)
+		return nil
+	}
+	defer rows.Close()
+	var groups []Group
+	for rows.Next() {
+		var g Group
+		if err := rows.Scan(&g.ChatID, &g.Title, &g.Activated); err != nil {
+			log.Printf("ERROR Groups 异常: %v", err)
+			return nil
+		}
+		groups = append(groups, g)
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("ERROR Groups 异常: %v", err)
+		return nil
+	}
+	return groups
+}
+
+// GroupTitle 已登记的群名，没有记录时返回 false
+func (s *Store) GroupTitle(chatID int64) (string, bool) {
+	for _, g := range s.Groups() {
+		if g.ChatID == chatID {
+			return g.Title, true
+		}
+	}
+	return "", false
+}

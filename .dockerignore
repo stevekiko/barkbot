@@ -1,8 +1,4 @@
-__pycache__
-*.pyc
-*.db
-*.db-shm
-*.db-wal
-.env
-data/
-.git
+*
+!*.go
+!go.mod
+!go.sum
